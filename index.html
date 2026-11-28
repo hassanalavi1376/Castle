@@ -4008,20 +4008,27 @@ var MPRoom=(function(){
     var parts={},dc={send:function(s){conn.send(s)}};
     Object.defineProperty(dc,'readyState',{get:function(){return conn.open?'open':'closed'}});
     Object.defineProperty(dc,'bufferedAmount',{get:function(){return conn.dataChannel?conn.dataChannel.bufferedAmount:0}});
+    var q=[],pumping=false;
+    function pump(){
+      pumping=false;
+      while(q.length&&conn.open&&(!conn.dataChannel||conn.dataChannel.bufferedAmount<60000)){try{conn.send(q.shift())}catch(e){q.length=0;return}}
+      if(q.length&&conn.open){pumping=true;setTimeout(pump,25)}
+    }
     var api={open:conn.open,
       send:function(obj){
         if(!conn.open) return false;
         var s=JSON.stringify(obj);
-        if(s.length<30000){conn.send(s);return true}
-        var id=Math.random().toString(36).slice(2,8),n=Math.ceil(s.length/24000);
-        for(var i=0;i<n;i++) conn.send(JSON.stringify({_c:id,i:i,n:n,d:s.slice(i*24000,(i+1)*24000)}));
+        if(s.length<8000){q.push(s)}
+        else{var id=Math.random().toString(36).slice(2,8),n=Math.ceil(s.length/8000);
+          for(var i=0;i<n;i++) q.push(JSON.stringify({_c:id,i:i,n:n,d:s.slice(i*8000,(i+1)*8000)}));}
+        if(!pumping) pump();
         return true;
       },
       close:function(){try{conn.close()}catch(e){}},
-      buffered:function(){return dc.bufferedAmount}};
+      buffered:function(){return dc.bufferedAmount+q.length*8000}};
     conn.on('data',function(d){
       var m=d; if(typeof d==='string'){try{m=JSON.parse(d)}catch(e){return}}
-      if(m&&m._c){var p=parts[m._c]||(parts[m._c]={n:m.n,got:0,a:[]});p.a[m.i]=m.d;p.got++;
+      if(m&&m._c){var p=parts[m._c]||(parts[m._c]={n:m.n,got:0,a:[]});p.a[m.i]=m.d;p.got++;if(handlers.onchunk)handlers.onchunk(p.got,p.n);
         if(p.got===p.n){delete parts[m._c];try{m=JSON.parse(p.a.join(''))}catch(e){return}} else return}
       if(handlers.onmessage) handlers.onmessage(m);
     });
@@ -4275,7 +4282,8 @@ function mpStartHost(o){
   /* the guest builds the same world; he gets the teams swapped so that he is team 0 on his screen */
   var gg=grp.slice();gg[0]=grp[1];gg[1]=grp[0];
   var ro=roles.slice();
-  mpSend({k:'init',cfg:{np:np,grp:gg,peace:o.peace,rival:120,eraMode:G.eraMode,roles:ro,map:o.map||null,size:W},ter:rle(Array.from(G.ter)),deco:G.deco,stumps:G.stumps});
+  MP.initMsg={k:'init',cfg:{np:np,grp:gg,peace:o.peace,rival:120,eraMode:G.eraMode,roles:ro,map:o.map||null,size:W},ter:rle(Array.from(G.ter)),deco:G.deco,stumps:G.stumps};
+  mpSend(MP.initMsg);
 }
 function mpStartGuest(m){
   var c=m.cfg;
@@ -4288,9 +4296,12 @@ function mpStartGuest(m){
   var r0={k:'wait'};renderPanel();
 }
 function mpOnMsg(m){
+  try{mpOnMsg0(m)}catch(e){ if(typeof mpSay==='function'){var mp=$('mp');if(mp)mp.hidden=false;mpSay('خطا: '+(e&&e.message||e))} }
+}
+function mpOnMsg0(m){
   if(!m) return;
-  if(MP.role==='host'||MP.pendingRole==='host'){ if(m.k!=='hello') hostMsg(m); return }
-  if(m.k==='init') mpStartGuest(m);
+  if(MP.role==='host'||MP.pendingRole==='host'){ if(m.k==='need'&&MP.initMsg&&MP.ch) MP.ch.send(MP.initMsg); else if(m.k!=='hello'&&m.k!=='need') hostMsg(m); return }
+  if(m.k==='init'){ MP.gotInit=true; mpStartGuest(m) }
   else if(m.k==='s'&&MP.role==='guest') applySnap(m);
   else if(m.k==='toast'&&MP.role==='guest') (m.m||[]).forEach(function(t){toastOrig(t)});
   else if(m.k==='over'&&MP.role==='guest'){ if(G&&!G.over) endGameOrig(!!m.won) }
@@ -4340,8 +4351,8 @@ $('mpGo').addEventListener('click',function(){
 });
 function mpJoinRoom(code){
   mpSay('در حال ورود به اتاق…'); MP.pendingRole='guest';
-  MPRoom.join(code,{onmessage:mpOnMsg,onclose:mpOnClose}).then(function(ch){
-    MP.ch=ch; mpSay('وارد اتاق شدی؛ منتظر شروع بازی توسط میزبان…'); ch.send({k:'hello'});
+  MPRoom.join(code,{onmessage:mpOnMsg,onclose:mpOnClose,onchunk:function(g,n){mpSay('دریافت اطلاعات بازی… '+g+'/'+n)}}).then(function(ch){
+    MP.ch=ch; mpSay('وارد اتاق شدی؛ منتظر شروع بازی توسط میزبان…'); ch.send({k:'hello'});MP.gotInit=false;var tries=0;(function ask(){if(MP.gotInit||!ch.open||tries++>4)return;setTimeout(function(){if(!MP.gotInit&&ch.open){ch.send({k:'need'});mpSay('در انتظار میزبان… ('+tries+')');ask()}},8000)})();
   }).catch(function(e){mpSay(mpErr(e))});
 }
 $('mpJoin').addEventListener('click',function(){mpJoinRoom($('mpCodeIn').value)});
